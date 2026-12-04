@@ -1,0 +1,10 @@
+name = "Featherweight Silicone Racer (58g)"
+cad_file = "featherweight_racer.stl"
+cad_units = "millimeters"
+mass_kg = 0.058
+mu_static = 1.20
+mu_kinetic = 0.88
+rolling_resistance = 0.012
+downforce_n = 0.15
+max_motor_force_n = 1.55
+max_wheel_speed_mps = 4.0

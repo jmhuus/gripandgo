@@ -1,0 +1,10 @@
+name = "Heavy Prototype Mouse (168g)"
+cad_file = "heavy_proto.obj"
+cad_units = "millimeters"
+mass_kg = 0.168
+mu_static = 0.52
+mu_kinetic = 0.35
+rolling_resistance = 0.020
+downforce_n = 0.0
+max_motor_force_n = 1.15
+max_wheel_speed_mps = 2.6

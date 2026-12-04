@@ -1,0 +1,157 @@
+# Micromouse Physics & Maze-Solving Simulator
+
+A Linux-native desktop application (`mmsim-gui`) and full-featured companion CLI (`mmsim`) written in Rust for simulating Micromouse maze-solving algorithms in **C**, **C++**, and **Rust** with realistic **cornering traction physics** and **3D CAD chassis models**.
+
+---
+
+## Key Features
+
+- **Cornering & Tire Traction Physics (`1000 Hz`)**:
+  - Models rigid-body chassis dynamics $(x, y, \theta, v_x, v_y, \omega)$ with tire normal load, static peak friction ($\mu_s$), kinetic sliding friction ($\mu_k$), miniature-tire vertical load sensitivity, and yaw rotational inertia ($I_{zz}$) computed directly from the 3D CAD mesh and robot weight.
+  - Exceeding the friction circle during high-speed cornering ($m v_x \omega + F_{\text{long}} > \mu_s F_N$) triggers realistic tire breakaway, sideslip drift ($\beta$), and potential wall/post collisions.
+- **3D CAD Robot Chassis Support (`.stl` & `.obj`)**:
+  - Import ASCII/Binary **STL** or Wavefront **OBJ** exports directly from SolidWorks, Fusion 360, Onshape, FreeCAD, or KiCad.
+  - Automatically extracts bounding dimensions, volume, Center of Mass (CoM), yaw inertia $I_{zz}$, 2D convex collision hull, and shaded top-down 3D facets for live rendering.
+- **Multi-Language Solver SDK (`C`, `C++`, `Rust`)**:
+  - Standard zero-overhead C ABI (`sdk/c/micromouse_api.h`), C++20 wrapper (`sdk/c/micromouse_cpp.hpp`), and Rust SDK crate (`sdk/rust`).
+  - Pass source files (`.c`, `.cpp`, `Cargo.toml`) or compiled `.so` plugins directly to the GUI or CLI — `mmsim` compiles them automatically on the fly!
+  - Three actuation modes:
+    1. **Steering Vector (`MM_DRIVE_VECTOR`)**: command relative angle (e.g. `+20°` at `0.9 m/s` and `5.0 m/s²` acceleration)
+    2. **Chassis Twist (`MM_DRIVE_TWIST`)**: linear speed (`m/s`) + angular yaw rate (`deg/s`)
+    3. **Differential Wheels (`MM_DRIVE_WHEELS`)**: independent left & right wheel speeds (`m/s`)
+- **2D Rendered View, Gradient Trail & Playback Controls**:
+  - Vivid gradient trail (`Run Progress` spectrum or `Speed & Grip` mode highlighting tire slip in red-orange).
+  - Play, Pause (`Space`), Reset (`R`), single-tick `Step`, speed presets (`0.25x` – `10x`), and timeline scrubbing.
+  - Built-in interactive **Wall Editor** in the GUI + ASCII `.maze` / `.toml` / `.json` support.
+- **Powerhouse Companion CLI (`mmsim`)**:
+  - Headless runs, high-DPI **PNG** & **SVG** trail rendering, **CSV** & **JSON replay** exports, multi-parameter **weight $\times$ traction sweeps**, maze generation/editing, CAD analysis, and one-command project scaffolding.
+
+---
+
+## Repository Layout
+
+```text
+simulation/
+├── Cargo.toml                  # Rust workspace manifest
+├── sdk/
+│   ├── c/
+│   │   ├── micromouse_api.h    # Standard C11/C++ ABI header
+│   │   └── micromouse_cpp.hpp  # C++20 object-oriented wrapper
+│   └── rust/                   # `micromouse-sdk` crate for Rust solvers
+├── crates/
+│   ├── mm-core/                # CAD, maze, raycast sensors, cornering physics & 2D renderer
+│   ├── mm-cli/                 # `mmsim` command-line tool
+│   └── mm-gui/                 # `mmsim-gui` Linux desktop application (eframe/egui)
+├── examples/                   # Minimal solver templates (not solvers)
+│   ├── c_template/             # C11 starter (`template.c`)
+│   ├── cpp_template/           # C++20 starter (`template.cpp`)
+│   └── rust_template/          # Rust starter crate
+├── assets/
+│   ├── models/                 # 3D CAD meshes (.stl, .obj) + robot profiles (.toml)
+│   └── mazes/                  # Classic 16x16, 12x12, and 8x8 mazes (.maze)
+└── docs/
+    ├── slide_deck.html         # Self-contained interactive HTML slide deck
+    ├── Micromouse_Simulator_Guide.pptx # PowerPoint / LibreOffice / Google Slides deck
+    └── slide_deck.md           # Markdown slide source
+```
+
+---
+
+## Quick Start
+
+### 1. Build Both Desktop GUI and CLI
+
+```bash
+cd simulation
+cargo build --release
+```
+
+Binaries are placed in `target/release/mmsim-gui` and `target/release/mmsim`.
+
+### 2. Launch the Desktop GUI
+
+```bash
+./target/release/mmsim-gui
+```
+
+- **Space**: Play / Pause
+- **R**: Reset run
+- **`-` / `+`**: Slow down / Speed up playback
+- **Mouse Wheel / Right-Drag / Double-Click**: Zoom, pan, and re-center the 2D maze view
+
+### 3. Run Simulations & Sweeps from the CLI
+
+```bash
+# Scaffold a new solver from the examples/ templates (c, cpp, or rust)
+./target/release/mmsim algo init --lang <c|cpp|rust> ./my_solver
+
+# Run your solver on the 16x16 APEC maze and render a 2D gradient trail PNG
+./target/release/mmsim run \
+  --maze apec_classic_16x16 \
+  --algo /path/to/your_solver.c \
+  --robot classic_mouse \
+  --render-png run.png
+
+# Same, with Speed & Grip trail coloring and CSV telemetry
+./target/release/mmsim run \
+  --maze japan_slalom_16x16 \
+  --algo /path/to/your_solver.c \
+  --robot featherweight_racer \
+  --trail-mode speed \
+  --render-png run_speed.png \
+  --export-csv telemetry.csv
+
+# Sweep robot masses (58g, 95g, 168g) vs. tire grip (0.45, 0.85, 1.20)
+./target/release/mmsim sweep \
+  --maze cornering_benchmark_12x12 \
+  --algo /path/to/your_solver.c \
+  --masses-g "58,95,168" \
+  --mu-statics "0.45,0.85,1.20"
+
+# Inspect a 3D CAD file's dimensions, Center of Mass, and rotational inertia I_zz
+./target/release/mmsim cad info assets/models/classic_mouse.stl --mass-g 95
+
+# Generate a new solvable 16x16 maze
+./target/release/mmsim maze generate --width 16 --height 16 --seed 99 -o assets/mazes/my_16x16.maze
+```
+
+---
+
+## Writing Your Own Solver (C, C++, or Rust)
+
+No maze solvers are included on purpose: micromouse contestants are expected to write their own, so this repo ships only the SDK and the minimal templates in `examples/` (scaffold one with `mmsim algo init --lang <c|cpp|rust>`). If you keep private solvers in a sibling `../algorithms/` folder next to this repo, `mmsim-gui` discovers them automatically.
+
+Every sensor tick (default `50 Hz`, configurable `20–200 Hz`), the simulator raycasts 5 ToF/IR rangefinders (`front_m`, `front_left_m`, `front_right_m`, `left_m`, `right_m`), updates IMU + wheel encoder odometry, and calls `mm_step`.
+
+### Example in C (`my_solver.c`)
+
+```c
+#include "micromouse_api.h"
+
+uint32_t mm_abi_version(void) { return MM_ABI_VERSION; }
+const char* mm_algorithm_name(void) { return "My C Solver"; }
+
+void mm_init(const MmConfig* cfg) {
+    // Set up your solver state for cfg->maze_width x cfg->maze_height
+}
+
+MmCommand mm_step(const MmSensorReading* s) {
+    if (s->goal_reached) {
+        return mm_cmd_stop("Goal Reached!");
+    }
+    if (!s->wall_left) {
+        // Accelerate along +20 deg left arc at 0.85 m/s (max 5.0 m/s^2)
+        return mm_cmd_vector(20.0f, 0.85f, 5.0f, "Cornering Left");
+    }
+    if (!s->wall_front) {
+        return mm_cmd_vector(0.0f, 1.10f, 6.0f, "Straight");
+    }
+    return mm_cmd_twist(0.0f, -240.0f, 6.0f, "Pivot Right");
+}
+```
+
+Pass it directly with `mmsim run --algo /path/to/your_solver.c` or select it in `mmsim-gui` — no manual `Makefile` required!
+
+## License
+
+MIT, see [LICENSE](LICENSE).

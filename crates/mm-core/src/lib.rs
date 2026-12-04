@@ -1,0 +1,150 @@
+pub mod cad;
+pub mod maze;
+pub mod physics;
+pub mod plugin;
+pub mod render2d;
+pub mod sensor;
+pub mod sim;
+
+use std::path::{Path, PathBuf};
+
+/// Locate the `simulation/` repository root relative to the running executable or CWD
+/// so built-in assets (`assets/mazes`, `assets/models`, `examples`, `sdk`) are always found.
+pub fn find_simulation_root() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.clone());
+        candidates.push(cwd.join("simulation"));
+        if let Some(p) = cwd.parent() {
+            candidates.push(p.to_path_buf());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur: Option<&Path> = exe.parent();
+        while let Some(d) = cur {
+            candidates.push(d.to_path_buf());
+            cur = d.parent();
+        }
+    }
+
+    for c in candidates {
+        if c.join("sdk").join("c").join("micromouse_api.h").exists() {
+            return c;
+        }
+    }
+    PathBuf::from(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cad::{encode_binary_stl, encode_obj, generate_parametric_mouse_tris, CadModel, CadUnits};
+    use crate::maze::Maze;
+    use crate::physics::{step_vehicle_physics, PhysicsState, RobotProfile};
+    use crate::plugin::BuiltinDemoSolver;
+    use crate::sim::{SimSettings, SimulationSession};
+    use micromouse_sdk::MmCommand;
+
+    #[test]
+    fn test_cad_stl_and_obj_roundtrip() {
+        let tris = generate_parametric_mouse_tris(96.0, 76.0, 30.0, true);
+        let stl_bytes = encode_binary_stl("test_mouse", &tris);
+        let parsed_stl = crate::cad::parse_stl(&stl_bytes).expect("parse binary STL");
+        let model_stl =
+            CadModel::from_triangles("test.stl".into(), &parsed_stl, CadUnits::Auto).unwrap();
+        assert!((model_stl.length_m - 0.096).abs() < 0.002);
+        assert!((model_stl.width_m - 0.076).abs() < 0.002);
+        assert!((model_stl.height_m - 0.030).abs() < 0.002);
+        assert!(model_stl.footprint_hull.len() >= 4);
+
+        let obj_str = encode_obj("test_mouse_obj", &tris);
+        let parsed_obj = crate::cad::parse_obj(obj_str.as_bytes()).expect("parse OBJ");
+        let model_obj =
+            CadModel::from_triangles("test.obj".into(), &parsed_obj, CadUnits::Auto).unwrap();
+        assert!((model_obj.length_m - model_stl.length_m).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_maze_ascii_roundtrip_and_solvability() {
+        let m = Maze::generate_solvable(16, 16, 42);
+        let path = m.shortest_path().expect("generated maze must be solvable");
+        assert!(path.len() >= 14);
+        let ascii = m.to_ascii();
+        let m2 = Maze::from_ascii(&ascii, "roundtrip").expect("parse ASCII maze");
+        assert_eq!(m.width, m2.width);
+        assert_eq!(m.height, m2.height);
+        assert_eq!(m.cells, m2.cells);
+        assert_eq!(m.start, m2.start);
+    }
+
+    #[test]
+    fn test_cornering_traction_breakaway_physics() {
+        // Open 8x8 arena (only perimeter walls) so we isolate pure tire cornering physics
+        let maze = Maze::empty_enclosed(8, 8);
+        let cad = CadModel::default_classic_chassis();
+
+        // Cornering at 1.05 m/s with 20 deg steering (~0.75 G lateral centripetal load):
+        // High-grip mouse (mu_s = 1.35) holds static grip; low-grip heavy mouse (mu_s = 0.42) breaks traction!
+        let cmd = MmCommand::vector(20.0, 1.05, 4.5, "hard corner");
+
+        // 1. High-traction featherweight racer (60g, mu_s = 1.35, mu_k = 1.05)
+        let mut grip_mouse = RobotProfile::default();
+        grip_mouse.mass_kg = 0.060;
+        grip_mouse.mu_static = 1.35;
+        grip_mouse.mu_kinetic = 1.05;
+        let mut s_grip = PhysicsState::new_at_pose(0.72, 0.72, 0.0);
+        s_grip.vx_mps = 1.05;
+
+        // 2. Heavy low-traction prototype (180g, mu_s = 0.42, mu_k = 0.28)
+        let mut slick_mouse = RobotProfile::default();
+        slick_mouse.mass_kg = 0.180;
+        slick_mouse.mu_static = 0.42;
+        slick_mouse.mu_kinetic = 0.28;
+        let mut s_slick = PhysicsState::new_at_pose(0.72, 0.72, 0.0);
+        s_slick.vx_mps = 1.05;
+
+        let mut grip_slipped = 0;
+        let mut slick_slipped = 0;
+        for _ in 0..450 {
+            step_vehicle_physics(&mut s_grip, &grip_mouse, &cad, &maze, &cmd, 0.001);
+            step_vehicle_physics(&mut s_slick, &slick_mouse, &cad, &maze, &cmd, 0.001);
+            if s_grip.is_slipping {
+                grip_slipped += 1;
+            }
+            if s_slick.is_slipping {
+                slick_slipped += 1;
+            }
+        }
+
+        // Heavy low-grip mouse must slip significantly more and achieve less heading change
+        assert!(
+            slick_slipped > grip_slipped + 100,
+            "Expected low-grip heavy mouse to break traction ({} vs {})",
+            slick_slipped,
+            grip_slipped
+        );
+        assert!(s_slick.slip_angle_deg.abs() > 5.0);
+    }
+
+    #[test]
+    fn test_builtin_demo_controller_drives_and_polls() {
+        let maze = Maze::generate_solvable(8, 8, 7);
+        let robot = RobotProfile::default();
+        let cad = CadModel::default_classic_chassis();
+        let mut settings = SimSettings::default();
+        settings.max_time_s = 45.0;
+
+        let mut sim = SimulationSession::new(
+            maze,
+            robot,
+            cad,
+            settings,
+            "Builtin Demo".into(),
+            Box::new(BuiltinDemoSolver::new()),
+        );
+        sim.advance_by(10.0);
+        let summary = sim.summary();
+        assert!(summary.sensor_ticks >= 490, "Expected ~50 Hz solver polling");
+        assert!(summary.total_distance_m > 0.5, "Demo controller should drive the robot");
+        assert!(sim.frames.len() > 100, "Expected recorded trail frames");
+    }
+}

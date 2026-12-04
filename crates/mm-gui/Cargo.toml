@@ -1,0 +1,19 @@
+[package]
+name = "mm-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux desktop GUI for Micromouse physics & maze-solving simulation"
+
+[[bin]]
+name = "mmsim-gui"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+mm-core.workspace = true
+micromouse-sdk.workspace = true

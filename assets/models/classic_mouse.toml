@@ -1,0 +1,10 @@
+name = "Classic Micromouse (95g)"
+cad_file = "classic_mouse.stl"
+cad_units = "millimeters"
+mass_kg = 0.095
+mu_static = 0.85
+mu_kinetic = 0.60
+rolling_resistance = 0.015
+downforce_n = 0.0
+max_motor_force_n = 1.35
+max_wheel_speed_mps = 3.2

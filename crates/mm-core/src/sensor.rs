@@ -1,0 +1,154 @@
+//! Laser/ToF rangefinder raycasting and sensor packet builder.
+
+use crate::cad::CadModel;
+use crate::maze::{Maze, ObstacleRect};
+use crate::physics::PhysicsState;
+use micromouse_sdk::MmSensorReading;
+use serde::{Deserialize, Serialize};
+
+pub const MAX_SENSOR_RANGE_M: f32 = 1.50;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SensorRay {
+    pub origin: [f32; 2],
+    pub hit: [f32; 2],
+    pub distance_m: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SensorSuiteOutput {
+    pub reading: MmSensorReading,
+    pub rays: [SensorRay; 5],
+}
+
+/// Cast 5 rangefinder rays mounted near the outer contour of the 3D CAD chassis:
+/// [0] Front (0 deg), [1] Front-Left (+45 deg), [2] Front-Right (-45 deg),
+/// [3] Left (+90 deg), [4] Right (-90 deg).
+pub fn sample_sensors(
+    tick: u64,
+    time_s: f32,
+    dt_s: f32,
+    state: &PhysicsState,
+    cad: &CadModel,
+    maze: &Maze,
+    wall_contact_since_last_tick: bool,
+) -> SensorSuiteOutput {
+    let obstacles = maze.all_wall_rects();
+
+    let hl = 0.42 * cad.length_m;
+    let hw = 0.42 * cad.width_m;
+
+    // Sensor mount offsets in robot body frame (+X forward, +Y left) and local ray angles
+    let mounts: [([f32; 2], f32); 5] = [
+        ([hl, 0.0], 0.0),                                   // Front
+        ([hl * 0.75, hw * 0.72], std::f32::consts::FRAC_PI_4),  // Front-Left (+45 deg)
+        ([hl * 0.75, -hw * 0.72], -std::f32::consts::FRAC_PI_4), // Front-Right (-45 deg)
+        ([hl * 0.18, hw], std::f32::consts::FRAC_PI_2),     // Left (+90 deg)
+        ([hl * 0.18, -hw], -std::f32::consts::FRAC_PI_2),   // Right (-90 deg)
+    ];
+
+    let (sy, cy) = state.yaw_rad.sin_cos();
+    let mut rays = [SensorRay {
+        origin: [0.0, 0.0],
+        hit: [0.0, 0.0],
+        distance_m: MAX_SENSOR_RANGE_M,
+    }; 5];
+
+    for (i, &(local_pos, rel_angle)) in mounts.iter().enumerate() {
+        let ox = state.x_m + local_pos[0] * cy - local_pos[1] * sy;
+        let oy = state.y_m + local_pos[0] * sy + local_pos[1] * cy;
+        let ray_angle = state.yaw_rad + rel_angle;
+        let (dy, dx) = ray_angle.sin_cos();
+
+        let dist = raycast_obstacles([ox, oy], [dx, dy], MAX_SENSOR_RANGE_M, &obstacles);
+        rays[i] = SensorRay {
+            origin: [ox, oy],
+            hit: [ox + dx * dist, oy + dy * dist],
+            distance_m: dist,
+        };
+    }
+
+    let (col, row) = maze.world_to_cell(state.x_m, state.y_m);
+    let goal_reached = maze.is_goal(col, row) as u8;
+
+    // Thresholds calibrated to cell geometry relative to chassis sensor mounts:
+    // At cell center, an adjacent wall is ~45-55mm away; an open cell's next wall is ~225mm away.
+    let front_thresh = (maze.cell_size_m * 0.58).max(0.075);
+    let side_thresh = (maze.cell_size_m * 0.58).max(0.075);
+    let diag_thresh = (maze.cell_size_m * 0.82).max(0.10);
+
+    let reading = MmSensorReading {
+        tick,
+        time_s,
+        dt_s,
+        front_m: rays[0].distance_m,
+        front_left_m: rays[1].distance_m,
+        front_right_m: rays[2].distance_m,
+        left_m: rays[3].distance_m,
+        right_m: rays[4].distance_m,
+        wall_front: (rays[0].distance_m < front_thresh) as u8,
+        wall_left: (rays[3].distance_m < side_thresh) as u8,
+        wall_right: (rays[4].distance_m < side_thresh) as u8,
+        wall_front_left: (rays[1].distance_m < diag_thresh) as u8,
+        wall_front_right: (rays[2].distance_m < diag_thresh) as u8,
+        is_slipping: state.is_slipping as u8,
+        wall_contact: wall_contact_since_last_tick as u8,
+        goal_reached,
+        gyro_yaw_rad: state.yaw_rad,
+        gyro_yaw_rate_rps: state.omega_rps,
+        accel_long_mps2: state.ax_mps2,
+        accel_lat_mps2: state.ay_mps2,
+        forward_speed_mps: state.vx_mps,
+        lateral_speed_mps: state.vy_mps,
+        encoder_left_dist_m: state.encoder_left_m,
+        encoder_right_dist_m: state.encoder_right_m,
+        pose_x_m: state.x_m,
+        pose_y_m: state.y_m,
+        current_col: col,
+        current_row: row,
+    };
+
+    SensorSuiteOutput { reading, rays }
+}
+
+fn raycast_obstacles(
+    origin: [f32; 2],
+    dir: [f32; 2],
+    max_dist: f32,
+    obstacles: &[ObstacleRect],
+) -> f32 {
+    let mut best = max_dist;
+    let inv_x = if dir[0].abs() > 1e-8 {
+        1.0 / dir[0]
+    } else {
+        f32::INFINITY * dir[0].signum()
+    };
+    let inv_y = if dir[1].abs() > 1e-8 {
+        1.0 / dir[1]
+    } else {
+        f32::INFINITY * dir[1].signum()
+    };
+
+    for r in obstacles {
+        let tx1 = (r.min_x - origin[0]) * inv_x;
+        let tx2 = (r.max_x - origin[0]) * inv_x;
+        let tmin_x = tx1.min(tx2);
+        let tmax_x = tx1.max(tx2);
+
+        let ty1 = (r.min_y - origin[1]) * inv_y;
+        let ty2 = (r.max_y - origin[1]) * inv_y;
+        let tmin_y = ty1.min(ty2);
+        let tmax_y = ty1.max(ty2);
+
+        let t_enter = tmin_x.max(tmin_y);
+        let t_exit = tmax_x.min(tmax_y);
+
+        if t_exit >= 0.0 && t_enter <= t_exit {
+            let hit_t = if t_enter >= 0.0 { t_enter } else { 0.0 };
+            if hit_t < best {
+                best = hit_t;
+            }
+        }
+    }
+    best
+}

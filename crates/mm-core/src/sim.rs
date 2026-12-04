@@ -1,0 +1,460 @@
+//! Deterministic Micromouse physics + sensor/algorithm simulation loop, trajectory
+//! history recorder, and shared gradient color palette.
+
+use crate::cad::CadModel;
+use crate::maze::Maze;
+use crate::physics::{step_vehicle_physics, PhysicsState, RobotProfile};
+use crate::sensor::{sample_sensors, SensorRay};
+use micromouse_sdk::{MicromouseSolver, MmCommand, MmConfig, MmDriveMode};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrailColorMode {
+    /// Vivid chronological gradient from start of run (cyan) to latest position (magenta/gold).
+    #[default]
+    RunProgress,
+    /// Cool blue (slow) -> emerald/yellow (fast) -> bright red-orange where tires slip!
+    SpeedAndGrip,
+}
+
+/// Shared RGBA color helper `[r, g, b, a]` for the 2D trail in both GUI and CLI exports.
+pub fn trail_gradient_rgba(
+    progress: f32,
+    speed_mps: f32,
+    is_slipping: bool,
+    mode: TrailColorMode,
+) -> [u8; 4] {
+    match mode {
+        TrailColorMode::RunProgress => {
+            // 5-stop vivid aurora gradient:
+            // 0.00 Cyan (#22D3EE) -> 0.30 Emerald (#34D399) -> 0.60 Gold (#FBBF24)
+            // -> 0.82 Coral (#FB7185) -> 1.00 Magenta (#E879F9)
+            let stops: [(f32, [f32; 3]); 5] = [
+                (0.00, [34.0, 211.0, 238.0]),
+                (0.30, [52.0, 211.0, 153.0]),
+                (0.60, [251.0, 191.0, 36.0]),
+                (0.82, [251.0, 113.0, 133.0]),
+                (1.00, [232.0, 121.0, 249.0]),
+            ];
+            let t = progress.clamp(0.0, 1.0);
+            let mut rgb = stops[4].1;
+            for w in stops.windows(2) {
+                let (t0, c0) = w[0];
+                let (t1, c1) = w[1];
+                if t >= t0 && t <= t1 {
+                    let u = ((t - t0) / (t1 - t0).max(1e-5)).clamp(0.0, 1.0);
+                    rgb = [
+                        c0[0] + (c1[0] - c0[0]) * u,
+                        c0[1] + (c1[1] - c0[1]) * u,
+                        c0[2] + (c1[2] - c0[2]) * u,
+                    ];
+                    break;
+                }
+            }
+            [rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, 235]
+        }
+        TrailColorMode::SpeedAndGrip => {
+            if is_slipping {
+                return [255, 68, 56, 250];
+            }
+            let u = (speed_mps / 1.8).clamp(0.0, 1.0);
+            let (r, g, b) = if u < 0.5 {
+                let k = u * 2.0;
+                (
+                    35.0 + (34.0 - 35.0) * k,
+                    130.0 + (215.0 - 130.0) * k,
+                    245.0 + (120.0 - 245.0) * k,
+                )
+            } else {
+                let k = (u - 0.5) * 2.0;
+                (
+                    34.0 + (250.0 - 34.0) * k,
+                    215.0 + (204.0 - 215.0) * k,
+                    120.0 + (21.0 - 120.0) * k,
+                )
+            };
+            [r as u8, g as u8, b as u8, 235]
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimSettings {
+    pub physics_hz: f32,
+    pub sensor_hz: f32,
+    pub max_time_s: f32,
+    pub trail_record_hz: f32,
+}
+
+impl Default for SimSettings {
+    fn default() -> Self {
+        Self {
+            physics_hz: 1000.0,
+            sensor_hz: 50.0,
+            max_time_s: 120.0,
+            trail_record_hz: 60.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameSnapshot {
+    pub time_s: f32,
+    pub x_m: f32,
+    pub y_m: f32,
+    pub yaw_rad: f32,
+    pub speed_mps: f32,
+    pub vx_mps: f32,
+    pub vy_mps: f32,
+    pub omega_rps: f32,
+    pub lateral_g: f32,
+    pub traction_utilization: f32,
+    pub slip_angle_deg: f32,
+    pub is_slipping: bool,
+    pub wall_contact: bool,
+    pub collision_count: u32,
+    pub rays: [SensorRay; 5],
+    pub status_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub algorithm_name: String,
+    pub robot_name: String,
+    pub maze_name: String,
+    pub mass_g: f32,
+    pub mu_static: f32,
+    pub mu_kinetic: f32,
+    pub sensor_hz: f32,
+    pub goal_reached: bool,
+    pub first_goal_time_s: Option<f32>,
+    pub solver_completed: bool,
+    pub total_sim_time_s: f32,
+    pub total_distance_m: f32,
+    pub peak_speed_mps: f32,
+    pub peak_lateral_g: f32,
+    pub peak_slip_angle_deg: f32,
+    pub slip_fraction: f32,
+    pub collision_count: u32,
+    pub sensor_ticks: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayRecording {
+    pub summary: RunSummary,
+    pub maze: Maze,
+    pub robot: RobotProfile,
+    pub cad: CadModel,
+    pub frames: Vec<FrameSnapshot>,
+}
+
+/// Interactive & batch simulation session driving physics at `physics_hz` (1000 Hz)
+/// and querying the C/C++/Rust maze solver at `sensor_hz` (e.g. 50 Hz).
+pub struct SimulationSession {
+    pub maze: Maze,
+    pub robot: RobotProfile,
+    pub cad: CadModel,
+    pub settings: SimSettings,
+    pub algorithm_name: String,
+
+    solver: Box<dyn MicromouseSolver>,
+    pub state: PhysicsState,
+    pub last_cmd: MmCommand,
+    pub last_rays: [SensorRay; 5],
+
+    pub sim_time_s: f32,
+    physics_step_count: u64,
+    next_sensor_time_s: f32,
+    next_trail_time_s: f32,
+    pub sensor_ticks: u64,
+    wall_contact_latch: bool,
+
+    pub first_goal_time_s: Option<f32>,
+    pub solver_completed: bool,
+    pub total_distance_m: f32,
+    pub peak_speed_mps: f32,
+    pub peak_lateral_g: f32,
+    pub peak_slip_angle_deg: f32,
+    moving_steps: u64,
+    slipping_steps: u64,
+
+    pub frames: Vec<FrameSnapshot>,
+}
+
+impl SimulationSession {
+    pub fn new(
+        maze: Maze,
+        robot: RobotProfile,
+        cad: CadModel,
+        settings: SimSettings,
+        algorithm_name: String,
+        mut solver: Box<dyn MicromouseSolver>,
+    ) -> Self {
+        let (sx, sy) = maze.cell_center_m(maze.start.0, maze.start.1);
+        // Orient mouse toward an open exit from the start cell (prefer North, then East, etc.)
+        let start_yaw = if !maze.has_wall(maze.start.0, maze.start.1, crate::maze::CardinalDir::North)
+        {
+            std::f32::consts::FRAC_PI_2
+        } else if !maze.has_wall(maze.start.0, maze.start.1, crate::maze::CardinalDir::East) {
+            0.0
+        } else if !maze.has_wall(maze.start.0, maze.start.1, crate::maze::CardinalDir::South) {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            std::f32::consts::PI
+        };
+
+        let mut goal_cols = [0u32; 4];
+        let mut goal_rows = [0u32; 4];
+        let num_goals = maze.goals.len().min(4);
+        for i in 0..num_goals {
+            goal_cols[i] = maze.goals[i].0;
+            goal_rows[i] = maze.goals[i].1;
+        }
+
+        let mm_cfg = MmConfig {
+            maze_width: maze.width,
+            maze_height: maze.height,
+            cell_size_m: maze.cell_size_m,
+            wall_thickness_m: maze.wall_thickness_m,
+            sensor_hz: settings.sensor_hz.max(5.0),
+            mouse_length_m: cad.length_m,
+            mouse_width_m: cad.width_m,
+            wheel_track_m: robot.wheel_track_m(&cad),
+            wheelbase_m: robot.wheelbase_m(&cad),
+            mass_kg: robot.mass_kg,
+            mu_static: robot.mu_static,
+            mu_kinetic: robot.mu_kinetic,
+            start_col: maze.start.0,
+            start_row: maze.start.1,
+            num_goals: num_goals as u32,
+            goal_cols,
+            goal_rows,
+        };
+
+        solver.init(&mm_cfg);
+
+        let state = PhysicsState::new_at_pose(sx, sy, start_yaw);
+        let init_sensors = sample_sensors(0, 0.0, 1.0 / mm_cfg.sensor_hz, &state, &cad, &maze, false);
+
+        let mut session = Self {
+            maze,
+            robot,
+            cad,
+            settings,
+            algorithm_name,
+            solver,
+            state,
+            last_cmd: MmCommand::default().with_status("Ready"),
+            last_rays: init_sensors.rays,
+            sim_time_s: 0.0,
+            physics_step_count: 0,
+            next_sensor_time_s: 0.0,
+            next_trail_time_s: 0.0,
+            sensor_ticks: 0,
+            wall_contact_latch: false,
+            first_goal_time_s: None,
+            solver_completed: false,
+            total_distance_m: 0.0,
+            peak_speed_mps: 0.0,
+            peak_lateral_g: 0.0,
+            peak_slip_angle_deg: 0.0,
+            moving_steps: 0,
+            slipping_steps: 0,
+            frames: Vec::with_capacity(4096),
+        };
+        session.record_snapshot();
+        session
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.solver_completed || self.sim_time_s >= self.settings.max_time_s
+    }
+
+    /// Advance simulation by `duration_s` simulated seconds.
+    pub fn advance_by(&mut self, duration_s: f32) {
+        if self.is_finished() || duration_s <= 0.0 {
+            return;
+        }
+        let dt_phys = 1.0 / self.settings.physics_hz.clamp(200.0, 5000.0);
+        let sensor_period = 1.0 / self.settings.sensor_hz.clamp(5.0, 1000.0);
+        let trail_period = 1.0 / self.settings.trail_record_hz.clamp(10.0, 240.0);
+
+        let steps = ((duration_s / dt_phys).round() as usize).max(1);
+        for _ in 0..steps {
+            if self.is_finished() {
+                break;
+            }
+
+            // Poll sensors & invoke C/C++/Rust algorithm at `sensor_hz`
+            if self.sim_time_s + 1e-6 >= self.next_sensor_time_s {
+                let suite = sample_sensors(
+                    self.sensor_ticks,
+                    self.sim_time_s,
+                    sensor_period,
+                    &self.state,
+                    &self.cad,
+                    &self.maze,
+                    self.wall_contact_latch,
+                );
+                self.wall_contact_latch = false;
+                self.last_rays = suite.rays;
+                self.last_cmd = self.solver.step(&suite.reading);
+                self.sensor_ticks += 1;
+                self.next_sensor_time_s += sensor_period;
+
+                if MmDriveMode::from_u32(self.last_cmd.mode) == MmDriveMode::StopSolved
+                    && self.state.speed_mps() < 0.04
+                {
+                    self.solver_completed = true;
+                }
+            }
+
+            let prev_x = self.state.x_m;
+            let prev_y = self.state.y_m;
+            step_vehicle_physics(
+                &mut self.state,
+                &self.robot,
+                &self.cad,
+                &self.maze,
+                &self.last_cmd,
+                dt_phys,
+            );
+            self.physics_step_count += 1;
+            self.sim_time_s = (self.physics_step_count as f32) * dt_phys;
+
+            let ds = ((self.state.x_m - prev_x).powi(2) + (self.state.y_m - prev_y).powi(2)).sqrt();
+            self.total_distance_m += ds;
+
+            let spd = self.state.speed_mps();
+            if spd > self.peak_speed_mps {
+                self.peak_speed_mps = spd;
+            }
+            if self.state.lateral_g > self.peak_lateral_g {
+                self.peak_lateral_g = self.state.lateral_g;
+            }
+            if self.state.slip_angle_deg.abs() > self.peak_slip_angle_deg {
+                self.peak_slip_angle_deg = self.state.slip_angle_deg.abs();
+            }
+            if spd > 0.05 {
+                self.moving_steps += 1;
+                if self.state.is_slipping {
+                    self.slipping_steps += 1;
+                }
+            }
+            if self.state.wall_contact {
+                self.wall_contact_latch = true;
+            }
+
+            let (col, row) = self.maze.world_to_cell(self.state.x_m, self.state.y_m);
+            if self.first_goal_time_s.is_none() && self.maze.is_goal(col, row) {
+                let (gcx, gcy) = self.maze.cell_center_m(col, row);
+                let dist_center =
+                    ((self.state.x_m - gcx).powi(2) + (self.state.y_m - gcy).powi(2)).sqrt();
+                if dist_center < self.maze.cell_size_m * 0.42 {
+                    self.first_goal_time_s = Some(self.sim_time_s);
+                }
+            }
+
+            if MmDriveMode::from_u32(self.last_cmd.mode) == MmDriveMode::StopSolved
+                && spd < 0.025
+            {
+                self.solver_completed = true;
+            }
+
+            if self.sim_time_s + 1e-6 >= self.next_trail_time_s || self.solver_completed {
+                // Keep rays fresh at trail frame rate for crisp playback scrubbing
+                let preview = sample_sensors(
+                    self.sensor_ticks,
+                    self.sim_time_s,
+                    sensor_period,
+                    &self.state,
+                    &self.cad,
+                    &self.maze,
+                    self.state.wall_contact,
+                );
+                self.last_rays = preview.rays;
+                self.record_snapshot();
+                self.next_trail_time_s += trail_period;
+            }
+        }
+    }
+
+    /// Advance exactly one sensor/controller cycle (e.g. 20 ms at 50 Hz).
+    pub fn step_one_sensor_tick(&mut self) {
+        let period = 1.0 / self.settings.sensor_hz.clamp(5.0, 1000.0);
+        self.advance_by(period);
+    }
+
+    /// Run until solver signals completion, or first goal arrival if `stop_on_first_goal` is set,
+    /// or `max_time_s` elapses.
+    pub fn run_to_completion(&mut self, stop_on_first_goal: bool) -> RunSummary {
+        let chunk = 0.05f32;
+        while !self.is_finished() {
+            self.advance_by(chunk);
+            if stop_on_first_goal && self.first_goal_time_s.is_some() {
+                break;
+            }
+        }
+        self.summary()
+    }
+
+    fn record_snapshot(&mut self) {
+        self.frames.push(FrameSnapshot {
+            time_s: self.sim_time_s,
+            x_m: self.state.x_m,
+            y_m: self.state.y_m,
+            yaw_rad: self.state.yaw_rad,
+            speed_mps: self.state.speed_mps(),
+            vx_mps: self.state.vx_mps,
+            vy_mps: self.state.vy_mps,
+            omega_rps: self.state.omega_rps,
+            lateral_g: self.state.lateral_g,
+            traction_utilization: self.state.traction_utilization,
+            slip_angle_deg: self.state.slip_angle_deg,
+            is_slipping: self.state.is_slipping,
+            wall_contact: self.state.wall_contact,
+            collision_count: self.state.collision_count,
+            rays: self.last_rays,
+            status_text: self.last_cmd.status_str().to_string(),
+        });
+    }
+
+    pub fn summary(&self) -> RunSummary {
+        let slip_fraction = if self.moving_steps > 0 {
+            (self.slipping_steps as f32) / (self.moving_steps as f32)
+        } else {
+            0.0
+        };
+        RunSummary {
+            algorithm_name: self.algorithm_name.clone(),
+            robot_name: self.robot.name.clone(),
+            maze_name: self.maze.name.clone(),
+            mass_g: self.robot.mass_kg * 1000.0,
+            mu_static: self.robot.mu_static,
+            mu_kinetic: self.robot.mu_kinetic,
+            sensor_hz: self.settings.sensor_hz,
+            goal_reached: self.first_goal_time_s.is_some(),
+            first_goal_time_s: self.first_goal_time_s,
+            solver_completed: self.solver_completed,
+            total_sim_time_s: self.sim_time_s,
+            total_distance_m: self.total_distance_m,
+            peak_speed_mps: self.peak_speed_mps,
+            peak_lateral_g: self.peak_lateral_g,
+            peak_slip_angle_deg: self.peak_slip_angle_deg,
+            slip_fraction,
+            collision_count: self.state.collision_count,
+            sensor_ticks: self.sensor_ticks,
+        }
+    }
+
+    pub fn to_replay(&self) -> ReplayRecording {
+        ReplayRecording {
+            summary: self.summary(),
+            maze: self.maze.clone(),
+            robot: self.robot.clone(),
+            cad: self.cad.clone(),
+            frames: self.frames.clone(),
+        }
+    }
+}

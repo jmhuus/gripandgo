@@ -1,0 +1,9 @@
+/target/
+**/*.rs.bk
+*.so
+*.o
+*.d
+.DS_Store
+/build/
+/tmp/
+/algorithms/

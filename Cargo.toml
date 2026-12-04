@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "sdk/rust",
+    "crates/mm-core",
+    "crates/mm-cli",
+    "crates/mm-gui",
+    "examples/rust_template",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Jordan Huus"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+png = "0.17"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.31"
+micromouse-sdk = { path = "sdk/rust" }
+mm-core = { path = "crates/mm-core" }
