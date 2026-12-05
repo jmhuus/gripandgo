@@ -67,8 +67,7 @@ impl DynamicPluginSolver {
         let canonical = fs::canonicalize(so_path).unwrap_or_else(|_| so_path.to_path_buf());
         // Copy to a unique temp file per load so rebuilding & reloading the same `.so` in the GUI
         // never hits Linux dlopen inode caching!
-        let cache_dir = std::env::temp_dir().join("mmsim_plugin_instances");
-        let _ = fs::create_dir_all(&cache_dir);
+        let cache_dir = private_cache_dir("plugin_instances")?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -242,10 +241,58 @@ pub fn compile_if_needed(path: &Path, sdk_root: &Path) -> Result<PathBuf, String
     }
 }
 
+/// Returns a per-user scratch directory (`<base>/<sub>`) for compiled and staged solver
+/// libraries. The base is `$XDG_CACHE_HOME/mmsim`, `~/.cache/mmsim`, or `/tmp/mmsim-<uid>` as
+/// a last resort. The base is created with mode 0700 and rejected if it is a symlink, owned by
+/// another user, or accessible by group/others. A fixed, shared path under `/tmp` would let
+/// another local user pre-create it and swap in their own `.so` before we `dlopen` it.
+fn private_cache_dir(sub: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let uid = unsafe { libc::getuid() };
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".cache"))
+        })
+        .map(|c| c.join("mmsim"))
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("mmsim-{}", uid)));
+
+    if let Some(parent) = base.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create '{}': {}", parent.display(), e))?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(&base) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("Failed to create '{}': {}", base.display(), e)),
+    }
+
+    let meta = fs::symlink_metadata(&base)
+        .map_err(|e| format!("Failed to stat '{}': {}", base.display(), e))?;
+    if !meta.is_dir() || meta.uid() != uid {
+        return Err(format!(
+            "Refusing to use solver cache '{}': not a directory owned by the current user",
+            base.display()
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to restrict '{}': {}", base.display(), e))?;
+    }
+
+    let dir = base.join(sub);
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create '{}': {}", dir.display(), e))?;
+    Ok(dir)
+}
+
 fn compile_c_or_cpp(src: &Path, sdk_root: &Path, is_cpp: bool) -> Result<PathBuf, String> {
     let include_dir = sdk_root.join("c");
-    let out_dir = std::env::temp_dir().join("mmsim_compiled_solvers");
-    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let out_dir = private_cache_dir("compiled_solvers")?;
 
     let stem = src
         .file_stem()
